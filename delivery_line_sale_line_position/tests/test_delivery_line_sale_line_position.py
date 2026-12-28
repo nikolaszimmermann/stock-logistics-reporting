@@ -108,11 +108,75 @@ class TestDeliveryLineSaleLinePosition(BaseCommon):
         self.assertEqual({len(row) for row in rows}, {len(header)})
 
     def test_report_done_aggregated(self):
-        """Aggregated lines can be of several sale lines: no position is shown."""
         self._set_lots_on_delivery_slip(False)
         self._validate_picking()
         header, rows = self._render_table(self.picking, "stock_move_line_table")
+        self.assertEqual(header[:2], ["th_sml_pos", "th_sml_product"])
+        self.assertEqual([row[0] for row in rows], ["001", "002"])
+        self.assertEqual({len(row) for row in rows}, {len(header)})
+
+    def test_report_done_aggregated_without_sale(self):
+        self._set_lots_on_delivery_slip(False)
+        # Remove reference to prevent linking to a new sale order line when done
+        self.picking.move_ids.write({"sale_line_id": False, "reference_ids": False})
+        self._validate_picking()
+        header, rows = self._render_table(self.picking, "stock_move_line_table")
         self.assertEqual(header[0], "th_sml_product")
+        self.assertEqual({len(row) for row in rows}, {len(header)})
+
+    def _get_aggregated_quantities(self, picking):
+        lines = picking.move_line_ids._get_aggregated_product_quantities()
+        return [
+            (line["position_sale_line"], line["qty_ordered"], line["quantity"])
+            for line in lines.values()
+        ]
+
+    def test_aggregate_by_position(self):
+        """The same product is only aggregated within a position."""
+        order = self.env["sale.order"].create(
+            {
+                "partner_id": self.partner.id,
+                "warehouse_id": self.warehouse.id,
+                "order_line": [
+                    Command.create(
+                        {"product_id": self.product_2.id, "product_uom_qty": 2}
+                    ),
+                    Command.create(
+                        {"product_id": self.product_2.id, "product_uom_qty": 3}
+                    ),
+                ],
+            }
+        )
+        order.action_confirm()
+        picking = order.picking_ids
+        # Deliver the first position with two move lines
+        move = picking.move_ids[0]
+        move.quantity = 1
+        move.move_line_ids.copy({"quantity": 1})
+        picking.move_ids.picked = True
+        picking._action_done()
+        self.assertEqual(len(move.move_line_ids), 2)
+        self.assertEqual(
+            self._get_aggregated_quantities(picking), [("001", 2, 2), ("002", 3, 3)]
+        )
+
+    def test_aggregate_backorder_package(self):
+        """The ordered quantities include the backorder for lines in a package."""
+        self._set_lots_on_delivery_slip(False)
+        move_1, move_2 = self.picking.move_ids
+        move_1.quantity = 1
+        move_2.quantity = 2
+        package = self.env["stock.package"].create({})
+        self.picking.move_line_ids.result_package_id = package
+        self._validate_picking()
+        self.assertTrue(self.picking.backorder_ids)
+        self.assertEqual(
+            self._get_aggregated_quantities(self.picking),
+            [("001", 3, 1), ("002", 5, 2)],
+        )
+        header, rows = self._render_table(self.picking, "stock_move_line_table")
+        rows = [row for row in rows if len(row) > 1]  # without the package names
+        self.assertEqual([row[0] for row in rows], ["001", "002"])
         self.assertEqual({len(row) for row in rows}, {len(header)})
 
     def test_views(self):
